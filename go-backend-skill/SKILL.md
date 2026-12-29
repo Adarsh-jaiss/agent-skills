@@ -1,9 +1,9 @@
 ---
 name: go-backend-skill
-description: Scaffold or extend a Go backend with a layered service architecture — Gin HTTP, pgx/pgxpool (raw SQL, no ORM), Zap structured logging, River (Postgres-backed) jobs, Redis, env-validated config, per-domain service packages (init/models/dao/service/server), ServiceError error contract, RBAC permission middleware, timestamped SQL migrations. Use when starting a new Go API project "with the same structure" as an existing service of this shape, adding a new service/domain package, a new River job, a new config block, or a migration in such a project.
+description: Scaffold or extend a Go backend using the samora-be architecture — Gin HTTP, pgx/pgxpool (raw SQL, no ORM), Zap structured logging, River (Postgres-backed) jobs, Redis cache-aside caching, env-validated config, per-domain service packages (init/models/dao/service/server), ServiceError error contract, RBAC permission middleware, timestamped SQL migrations. Use when starting a new Go API project "with the same structure as samora-be", adding a new service/domain package, a new River job, a new config block, or a migration in such a project.
 ---
 
-# Go backend skill
+# Go backend skill (samora-be patterns)
 
 Stack: Go 1.25 · gin · jackc/pgx v5 (pgxpool) · go.uber.org/zap · riverqueue/river · redis/go-redis v9 · google/uuid · joho/godotenv · DataDog dd-trace-go v2 (optional) · go-playground/validator via gin binding tags.
 
@@ -16,7 +16,7 @@ Copy-paste templates for every core file live in [references/scaffold.md](refere
 ```
 <module>/
 ├── main.go                 # run(): config → logger → tracer → DB → Redis → services → router → serve → drain
-├── config/config.go        # Config struct + Load(); env only; validates; never logs, never exits
+├── config/                # env only; validates; never logs, never exits; one file per concern (see Config)
 ├── database/
 │   ├── database.go         # Connect(ctx, cfg, obs) (*pgxpool.Pool, error)
 │   ├── pgxdb/pgxdb.go      # DB handle routing to pool OR active tx; WithinTransaction
@@ -26,6 +26,7 @@ Copy-paste templates for every core file live in [references/scaffold.md](refere
 ├── observability/tracing.go# StartTracer (no-op when disabled)
 ├── middlewares/            # request_logger, access_log, recovery, security_headers, authentication,
 │                           # authorization (RequirePermission), service_key (machine-to-machine)
+├── cache/                 # cache-aside on Redis: GetOrLoad, Delete, Key, singleflight, jitter, circuit breaker (see Caching)
 ├── authorization/          # leaf pkg: Role, Permission consts, role→permission policy, Actor
 ├── models/                 # cross-cutting only: ServiceError, BaseModel
 ├── utils/                  # RespondError, LogServiceError, ParsePathUUID, Get*FromContext, DecodeStrictJSON, NetworkClient, S3
@@ -120,6 +121,57 @@ Full rules in [references/scaffold.md#logging-rules](references/scaffold.md#logg
 - List queries: whitelist sort fields in a map, build `ORDER BY col DIR, id DIR` from the whitelist only; escape `\ % _` for `ILIKE ... ESCAPE E'\\'`. Empty filter = `($2 = '' OR ...)`, nullable UUID filter = `($4::uuid IS NULL OR ...)`.
 - Return empty slices, not nil (`make([]T, 0)`), so JSON is `[]`.
 
+## Caching
+
+Postgres is the source of truth; Redis is how we keep load off it. **Every new read path must make a caching decision**: cache it with the strategy below, or record why not. Repeated reads of data that rarely changes must not hit Postgres on every request.
+
+### Ask the user first
+
+Before you write a new read path (endpoint, service method, or a job that reads data), ask the user how its data should be cached, and lead with your recommendation. Ask once per feature, bundled with any other questions, not once per method. Use your agent's question tool if it has one, with the recommended option first. The question must stand on its own:
+
+> **Caching for `<feature>`**: it reads `<data>` about `<how often>` and the data changes `<how often>`. I recommend **`<strategy>`**: key `<entity>:<firm_id>:<id>`, TTL `<ttl>`, cleared by `<which writes>`. Worst case, a user sees `<what>` up to `<ttl>` out of date. Use this, pick another strategy, or don't cache?
+
+- Skip the question only when the user or `AGENTS.md` already decided for this data, or the path only writes.
+- If the user says "your call" or doesn't answer, use your recommendation and say so in your summary.
+- Write the decision as a one-line comment beside the TTL constant (`// claimant detail: cache-aside, cleared on update/delete`).
+
+### Choosing a strategy
+
+| Data | Strategy | TTL | Invalidation |
+|---|---|---|---|
+| One entity read often, changed rarely (claimant detail, staff profile, firm settings) | cache-aside + delete on write | 5–15m | `Delete` every key the write made stale |
+| Reference/config data (templates, lookups, per-firm settings) | cache-aside, long TTL | 1h+ | delete on write |
+| Expensive aggregates where a little staleness is fine (dashboards, counts, reports) | cache-aside, TTL only | 1–5m | none; TTL is the freshness contract |
+| Hot lists and search results | usually don't cache; if a query is proven hot, short TTL | 30–60s | none |
+| Third-party API responses (cost or rate limited) | cache-aside | the provider's freshness | delete when we change the upstream |
+| **Don't cache** | auth/session/token checks and permissions (revocation must apply at once), money, billing and quotas, reads inside a write transaction (read-modify-write must read Postgres), per-request data that is never reused, highly sensitive fields (SSNs, medical detail) unless the user agrees | – | – |
+
+When unsure, recommend cache-aside + delete on write with a 5m TTL.
+
+### How to cache (`cache` package)
+
+```go
+// claimant detail: cache-aside, cleared on update/delete
+const claimantCacheTTL = 5 * time.Minute
+
+claimant, err := cache.GetOrLoad(ctx, s.cache, cache.Key("claimant", actor.FirmID, id), claimantCacheTTL,
+	func(ctx context.Context) (Claimant, error) { return s.dao.GetClaimant(ctx, actor.FirmID, id) })
+// ... after the write commits:
+s.cache.Delete(ctx, cache.Key("claimant", actor.FirmID, id))
+```
+
+- **Only in services**, never in DAOs or handlers. Every `ServiceImpl` has `cache *cache.Cache`; tests pass `nil`, which disables caching.
+- **Keys** are `<entity>:<firm_id>:<id>[:<variant>]` via `cache.Key`. Tenant data always includes the firm ID.
+- **Cache the DAO result** (domain struct), not the HTTP response. Every TTL is a named constant.
+- **Delete after the commit**, never inside the transaction, and delete every key the write touched (detail, plus any cached list or aggregate it feeds). A reader can still re-cache an old value in the instant around a write; the TTL bounds how long that lasts, so keep TTLs short for data where staleness hurts.
+- **Built in, don't reimplement:**
+  - errors (including `pgx.ErrNoRows`) are never cached;
+  - each Redis call has a 50ms budget (`CACHE_OP_TIMEOUT`), after which it counts as a miss and the DB answers;
+  - concurrent misses on one key share one load (singleflight, per replica);
+  - TTLs get 0–10% jitter so keys cached together don't expire together;
+  - a circuit breaker (`sony/gobreaker`) skips Redis for 10s after 5 consecutive failures, then lets 2 probes through. Misses and caller cancellations don't count as failures. `Delete` bypasses it so invalidations are never skipped.
+- **Redis is not a readiness dependency.** `/readyz` checks Postgres only; a Redis outage degrades to DB reads instead of taking every instance out of the load balancer. A future rate limiter gets its own client and breaker with its own failure policy.
+
 ## Migrations and schemas
 
 - One Postgres schema per domain (`CREATE SCHEMA IF NOT EXISTS dispositions;`). `database/schemas/<domain>.sql` is the full current snapshot (used by CI and fresh local DBs).
@@ -129,11 +181,31 @@ Full rules in [references/scaffold.md#logging-rules](references/scaffold.md#logg
 
 ## Config
 
-- `config.Load() (Config, error)`: `godotenv.Load()` (missing `.env` OK) then read env. One nested struct per concern (`DatabaseConfig`, `RedisConfig`, `XxxConfig`), each with a `loadXxxConfig(environment, ...)` function.
-- Helpers: `required`, `value(key, fallback)`, `boolValue`, `intInRange`, `positiveDuration`, `optionalUUID`, `requiredSecret(key, minBytes)`, `requiredURL`, `oneOf`.
+`config.Load() (Config, error)`: `godotenv.Load()` (missing `.env` OK), then one loader per concern. One file per concern, each owning its struct and its `loadXxxConfig(environment)` and nothing else:
+
+```
+config/
+├── config.go         # Config{App, HTTP, Database, River, Redis, Observability, Security, Providers, Limits} + Load(): composes the loaders, no parsing
+├── app.go            # AppConfig: ENV + Environment* consts, service name/version
+├── http.go           # HTTPConfig: PORT, server timeouts, header/body size caps
+├── database.go       # DatabaseConfig: DB_* connection, TLS, pool sizes
+├── river.go          # RiverConfig: WORKER_ENABLED, queue concurrency, job timeouts
+├── redis.go          # RedisConfig: REDIS_* address, TLS, pool
+├── observability.go  # ObservabilityConfig: LOG_*, tracing (DD_*/OTEL_*)
+├── security.go       # SecurityConfig: TRUSTED_PROXIES, CORS origins, token/session secrets and TTLs, service keys
+├── providers.go      # ProvidersConfig: one nested block per 3rd-party API (base URL, key, timeout, XxxEnabled)
+├── limits.go         # LimitsConfig: tunable business limits (rate limits, page caps, batch sizes)
+└── validation.go     # env readers (required, value, list, boolValue, intInRange, positiveDuration, requiredSecret, requiredURL, oneOf) + validate(cfg) for rules that span blocks
+```
+
+- **Placement rule**: a value belongs to the concern that *consumes* it. `PORT` → http; a provider's API key → providers (not security); a secret the API itself signs or verifies with → security. If you can't place it, it's probably a feature block: give it its own file.
+- **Blocks never read each other.** A loader gets only `environment` and reads its own env vars. A rule that needs two blocks ("A requires B") goes in `validate(cfg Config) error` in `validation.go`, called last in `Load`.
+- **Create a file when its first var arrives.** Don't add empty blocks or stub files; skip the files a project doesn't use (no Redis → no `redis.go`).
+- **Consumers take their block, not `Config`**: `database.Connect(ctx, cfg.Database)`, `auth_service.New(db, cfg.Security)`. Only `main.go` sees the whole `Config`.
 - `ENV ∈ {development, staging, production}`; stricter rules outside development (https URLs, `DB_SSLMODE=verify-full`, required `TRUSTED_PROXIES`, no console log format).
-- Features are flag-gated (`XxxEnabled`) and validated for coherent combinations ("A requires B"). Error messages name the env var.
-- Every new var goes into `.env.example` with a comment.
+- Features are flag-gated (`XxxEnabled`): read the flag first, then require the settings it needs. Error messages name the env var.
+- Every new var goes into `.env.example` with a comment, grouped under the same concern as its file.
+- Keep a `config_test.go` covering defaults and the strict non-development rules.
 
 ## Background jobs (River)
 
@@ -173,9 +245,10 @@ Full rules in [references/scaffold.md#logging-rules](references/scaffold.md#logg
 2. Permission consts in `authorization/permissions.go` + role policy entry
 3. Schema snapshot `database/schemas/<schema>.sql` + migration pair
 4. Wire in `main.go`: `New` → `RegisterRoutes` on the right group(s)
-5. Config block + `.env.example` if it needs settings
-6. Unit test for the non-trivial service logic
+5. Config: fields in the matching `config/<concern>.go` (or a new file) + `.env.example`, if it needs settings
+6. Caching decision for its read paths, asked with a recommendation (§Caching)
+7. Unit test for the non-trivial service logic
 
 **New job**: Args+Kind+InsertOpts in `jobs/args.go` (or `jobs/<feature>.go`), queue const, worker + consumer interface, register in `StartWorkers` (nil-guarded if optional), `Enqueue…` method on `Enqueuer`.
 
-**New endpoint**: request/response types in `models.go` → service method on interface + impl → handler in `server.go` → route + permission in `init.go`.
+**New endpoint**: request/response types in `models.go` → service method on interface + impl → handler in `server.go` → route + permission in `init.go` → for reads, the caching decision (§Caching): ask the user with a recommendation, then `GetOrLoad` on reads and `Delete` after writes.

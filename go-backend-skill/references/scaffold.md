@@ -1,6 +1,6 @@
 # Scaffold templates
 
-Replace `<module>` with the Go module name and `thing`/`Thing` with the domain noun. These templates are trimmed from a production service. Keep the shape and drop features the new project doesn't need.
+Replace `<module>` with the Go module name and `thing`/`Thing` with the domain noun. These templates are trimmed versions of the real samora-be files. Keep the shape and drop features the new project doesn't need.
 
 ## Contents
 - [go.mod deps](#gomod-deps)
@@ -9,7 +9,7 @@ Replace `<module>` with the Go module name and `thing`/`Thing` with the domain n
 - [utils/response.go](#utilsresponsego)
 - [database/database.go](#databasedatabasego)
 - [database/pgxdb/pgxdb.go](#databasepgxdbpgxdbgo)
-- [config/config.go](#configconfiggo)
+- [config/](#config)
 - [middlewares/](#middlewares)
 - [main.go](#maingo)
 - [Service package](#service-package)
@@ -358,61 +358,123 @@ func (db *DB) WithinTransaction(ctx context.Context, opts pgx.TxOptions, op func
 
 ---
 
-## config/config.go
+## config/
+
+One file per concern (layout and placement rules in SKILL.md §Config). Each file owns its struct and loader; `config.go` only composes.
+
+### config.go
 
 ```go
 // Package config loads and validates process configuration from environment
 // variables. It performs no logging and never terminates the process.
 package config
 
+type Config struct {
+	App           AppConfig
+	HTTP          HTTPConfig
+	Database      DatabaseConfig
+	River         RiverConfig
+	Redis         RedisConfig
+	Observability ObservabilityConfig
+	Security      SecurityConfig
+	Providers     ProvidersConfig
+	Limits        LimitsConfig
+}
+
+func (c Config) IsDevelopment() bool { return c.App.Environment == EnvironmentDevelopment }
+
+func Load() (Config, error) {
+	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("load .env: %w", err)
+	}
+	var cfg Config
+	var err error
+	if cfg.App, err = loadAppConfig(); err != nil {
+		return Config{}, err
+	}
+	env := cfg.App.Environment
+	if cfg.HTTP, err = loadHTTPConfig(); err != nil {
+		return Config{}, err
+	}
+	if cfg.Database, err = loadDatabaseConfig(env); err != nil {
+		return Config{}, err
+	}
+	// ... one line per block, same shape
+	if cfg.Providers, err = loadProvidersConfig(env); err != nil {
+		return Config{}, err
+	}
+	return cfg, validate(cfg)
+}
+```
+
+### app.go
+
+```go
 const (
 	EnvironmentDevelopment = "development"
 	EnvironmentStaging     = "staging"
 	EnvironmentProduction  = "production"
 )
 
-type Config struct {
-	Environment   string
-	Port          int
-	Database      DatabaseConfig
-	Redis         RedisConfig
-	Logging       LoggingConfig
-	Observability ObservabilityConfig
-	HTTP          HTTPConfig
-	Dispatcher    DispatcherConfig // WorkerEnabled gates River workers on this instance
-	Thing         ThingConfig      // one block per feature
+type AppConfig struct {
+	Environment string
 }
 
+func loadAppConfig() (AppConfig, error) {
+	environment, err := required("ENV")
+	if err != nil {
+		return AppConfig{}, err
+	}
+	environment = strings.ToLower(environment)
+	if !oneOf(environment, EnvironmentDevelopment, EnvironmentStaging, EnvironmentProduction) {
+		return AppConfig{}, errors.New("ENV must be development, staging, or production")
+	}
+	return AppConfig{Environment: environment}, nil
+}
+```
+
+### database.go (every concern file has this shape)
+
+```go
 type DatabaseConfig struct {
 	Host, User, Password, Name, SSLMode string
 	Port                                uint16
 	MaxConns, MinConns                  int32
 }
 
-func (c Config) IsDevelopment() bool { return c.Environment == EnvironmentDevelopment }
+func loadDatabaseConfig(environment string) (DatabaseConfig, error) {
+	var cfg DatabaseConfig
+	var err error
+	if cfg.Host, err = required("DB_HOST"); err != nil {
+		return cfg, err
+	}
+	// ... DB_USER, DB_PASSWORD, DB_NAME, DB_PORT, pool sizes
+	cfg.SSLMode = value("DB_SSLMODE", "disable")
+	if environment != EnvironmentDevelopment && cfg.SSLMode != "verify-full" {
+		return cfg, errors.New("DB_SSLMODE must be verify-full outside development")
+	}
+	return cfg, nil
+}
+```
 
-func Load() (Config, error) {
-	if err := godotenv.Load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return Config{}, fmt.Errorf("load .env: %w", err)
-	}
-	environment, err := required("ENV")
-	if err != nil {
-		return Config{}, err
-	}
-	environment = strings.ToLower(environment)
-	if !oneOf(environment, EnvironmentDevelopment, EnvironmentStaging, EnvironmentProduction) {
-		return Config{}, fmt.Errorf("ENV must be development, staging, or production")
-	}
-	port, err := intInRange("PORT", value("PORT", "8080"), 1, 65535)
-	if err != nil {
-		return Config{}, err
-	}
+### providers.go
+
+```go
+// ProvidersConfig holds one block per third-party API.
+type ProvidersConfig struct {
+	Thing ThingConfig
+}
+
+type ThingConfig struct {
+	Enabled bool
+	BaseURL string
+	APIKey  string
+	Timeout time.Duration
+}
+
+func loadProvidersConfig(environment string) (ProvidersConfig, error) {
 	thing, err := loadThingConfig(environment)
-	if err != nil {
-		return Config{}, err
-	}
-	// ... each block: parse, validate, return error naming the env var
-	return Config{Environment: environment, Port: port, Thing: thing /* ... */}, nil
+	return ProvidersConfig{Thing: thing}, err
 }
 
 // loadThingConfig: feature flag first, then the settings it requires.
@@ -423,13 +485,29 @@ func loadThingConfig(environment string) (ThingConfig, error) {
 	}
 	apiKey, err := required("THING_API_KEY")
 	if err != nil {
-		return ThingConfig{}, fmt.Errorf("THING_ENABLED requires THING_API_KEY")
+		return ThingConfig{}, errors.New("THING_ENABLED requires THING_API_KEY")
+	}
+	baseURL, err := requiredURL("THING_BASE_URL", environment)
+	if err != nil {
+		return ThingConfig{}, err
 	}
 	timeout, err := positiveDuration("THING_TIMEOUT", value("THING_TIMEOUT", "30s"))
 	if err != nil {
 		return ThingConfig{}, err
 	}
-	return ThingConfig{Enabled: true, APIKey: apiKey, Timeout: timeout}, nil
+	return ThingConfig{Enabled: true, BaseURL: baseURL, APIKey: apiKey, Timeout: timeout}, nil
+}
+```
+
+### validation.go
+
+```go
+// validate holds rules that span blocks. Single-block rules stay in their loader.
+func validate(cfg Config) error {
+	if cfg.Providers.Thing.Enabled && !cfg.River.WorkerEnabled {
+		return errors.New("THING_ENABLED requires WORKER_ENABLED")
+	}
+	return nil
 }
 
 func required(key string) (string, error) {
@@ -445,6 +523,17 @@ func value(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// list splits a comma-separated variable, dropping blanks.
+func list(key string) []string {
+	out := make([]string, 0)
+	for _, part := range strings.Split(os.Getenv(key), ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func boolValue(key string, fallback bool) (bool, error) {
@@ -473,6 +562,22 @@ func positiveDuration(key, raw string) (time.Duration, error) {
 		return 0, fmt.Errorf("%s must be a positive duration", key)
 	}
 	return v, nil
+}
+
+// requiredURL rejects non-https URLs outside development.
+func requiredURL(key, environment string) (string, error) {
+	raw, err := required(key)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", fmt.Errorf("%s must be an absolute http(s) URL", key)
+	}
+	if environment != EnvironmentDevelopment && u.Scheme != "https" {
+		return "", fmt.Errorf("%s must use https outside development", key)
+	}
+	return raw, nil
 }
 
 func oneOf(v string, allowed ...string) bool { return slices.Contains(allowed, v) }
