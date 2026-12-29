@@ -1,6 +1,6 @@
 # Scaffold templates
 
-Replace `<module>` with the Go module name and `thing`/`Thing` with the domain noun. These templates are trimmed versions of the real samora-be files. Keep the shape and drop features the new project doesn't need.
+Replace `<module>` with the Go module name and `thing`/`Thing` with the domain noun. These templates are trimmed from a production codebase. Keep the shape and drop features the new project doesn't need.
 
 ## Contents
 - [go.mod deps](#gomod-deps)

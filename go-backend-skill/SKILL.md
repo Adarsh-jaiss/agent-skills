@@ -1,9 +1,9 @@
 ---
 name: go-backend-skill
-description: Scaffold or extend a Go backend using the samora-be architecture — Gin HTTP, pgx/pgxpool (raw SQL, no ORM), Zap structured logging, River (Postgres-backed) jobs, Redis cache-aside caching, env-validated config, per-domain service packages (init/models/dao/service/server), ServiceError error contract, RBAC permission middleware, timestamped SQL migrations. Use when starting a new Go API project "with the same structure as samora-be", adding a new service/domain package, a new River job, a new config block, or a migration in such a project.
+description: Scaffold or extend a Go backend with a layered, production-ready architecture — Gin HTTP, pgx/pgxpool (raw SQL, no ORM), Zap structured logging, River (Postgres-backed) jobs, Redis cache-aside caching, env-validated config, per-domain service packages (init/models/dao/service/server), ServiceError error contract, RBAC permission middleware, timestamped SQL migrations. Use when starting a new Go API project with this structure, adding a new service/domain package, a new River job, a new config block, or a migration in such a project.
 ---
 
-# Go backend skill (samora-be patterns)
+# Go backend skill
 
 Stack: Go 1.25 · gin · jackc/pgx v5 (pgxpool) · go.uber.org/zap · riverqueue/river · redis/go-redis v9 · google/uuid · joho/godotenv · DataDog dd-trace-go v2 (optional) · go-playground/validator via gin binding tags.
 
