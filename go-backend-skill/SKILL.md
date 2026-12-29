@@ -129,39 +129,39 @@ Postgres is the source of truth; Redis is how we keep load off it. **Every new r
 
 Before you write a new read path (endpoint, service method, or a job that reads data), ask the user how its data should be cached, and lead with your recommendation. Ask once per feature, bundled with any other questions, not once per method. Use your agent's question tool if it has one, with the recommended option first. The question must stand on its own:
 
-> **Caching for `<feature>`**: it reads `<data>` about `<how often>` and the data changes `<how often>`. I recommend **`<strategy>`**: key `<entity>:<firm_id>:<id>`, TTL `<ttl>`, cleared by `<which writes>`. Worst case, a user sees `<what>` up to `<ttl>` out of date. Use this, pick another strategy, or don't cache?
+> **Caching for `<feature>`**: it reads `<data>` about `<how often>` and the data changes `<how often>`. I recommend **`<strategy>`**: key `<entity>:<workspace_id>:<id>`, TTL `<ttl>`, cleared by `<which writes>`. Worst case, a user sees `<what>` up to `<ttl>` out of date. Use this, pick another strategy, or don't cache?
 
 - Skip the question only when the user or `AGENTS.md` already decided for this data, or the path only writes.
 - If the user says "your call" or doesn't answer, use your recommendation and say so in your summary.
-- Write the decision as a one-line comment beside the TTL constant (`// claimant detail: cache-aside, cleared on update/delete`).
+- Write the decision as a one-line comment beside the TTL constant (`// thing detail: cache-aside, cleared on update/delete`).
 
 ### Choosing a strategy
 
 | Data | Strategy | TTL | Invalidation |
 |---|---|---|---|
-| One entity read often, changed rarely (claimant detail, staff profile, firm settings) | cache-aside + delete on write | 5–15m | `Delete` every key the write made stale |
-| Reference/config data (templates, lookups, per-firm settings) | cache-aside, long TTL | 1h+ | delete on write |
+| One entity read often, changed rarely (thing detail, user profile, workspace settings) | cache-aside + delete on write | 5–15m | `Delete` every key the write made stale |
+| Reference/config data (templates, lookups, per-workspace settings) | cache-aside, long TTL | 1h+ | delete on write |
 | Expensive aggregates where a little staleness is fine (dashboards, counts, reports) | cache-aside, TTL only | 1–5m | none; TTL is the freshness contract |
 | Hot lists and search results | usually don't cache; if a query is proven hot, short TTL | 30–60s | none |
 | Third-party API responses (cost or rate limited) | cache-aside | the provider's freshness | delete when we change the upstream |
-| **Don't cache** | auth/session/token checks and permissions (revocation must apply at once), money, billing and quotas, reads inside a write transaction (read-modify-write must read Postgres), per-request data that is never reused, highly sensitive fields (SSNs, medical detail) unless the user agrees | – | – |
+| **Don't cache** | auth/session/token checks and permissions (revocation must apply at once), money, billing and quotas, reads inside a write transaction (read-modify-write must read Postgres), per-request data that is never reused, highly sensitive fields (government IDs, health or financial records) unless the user agrees | – | – |
 
 When unsure, recommend cache-aside + delete on write with a 5m TTL.
 
 ### How to cache (`cache` package)
 
 ```go
-// claimant detail: cache-aside, cleared on update/delete
-const claimantCacheTTL = 5 * time.Minute
+// thing detail: cache-aside, cleared on update/delete
+const thingCacheTTL = 5 * time.Minute
 
-claimant, err := cache.GetOrLoad(ctx, s.cache, cache.Key("claimant", actor.FirmID, id), claimantCacheTTL,
-	func(ctx context.Context) (Claimant, error) { return s.dao.GetClaimant(ctx, actor.FirmID, id) })
+thing, err := cache.GetOrLoad(ctx, s.cache, cache.Key("thing", actor.WorkspaceID, id), thingCacheTTL,
+	func(ctx context.Context) (Thing, error) { return s.dao.GetThing(ctx, actor.WorkspaceID, id) })
 // ... after the write commits:
-s.cache.Delete(ctx, cache.Key("claimant", actor.FirmID, id))
+s.cache.Delete(ctx, cache.Key("thing", actor.WorkspaceID, id))
 ```
 
 - **Only in services**, never in DAOs or handlers. Every `ServiceImpl` has `cache *cache.Cache`; tests pass `nil`, which disables caching.
-- **Keys** are `<entity>:<firm_id>:<id>[:<variant>]` via `cache.Key`. Tenant data always includes the firm ID.
+- **Keys** are `<entity>:<workspace_id>:<id>[:<variant>]` via `cache.Key`. Tenant data always includes the workspace ID.
 - **Cache the DAO result** (domain struct), not the HTTP response. Every TTL is a named constant.
 - **Delete after the commit**, never inside the transaction, and delete every key the write touched (detail, plus any cached list or aggregate it feeds). A reader can still re-cache an old value in the instant around a write; the TTL bounds how long that lasts, so keep TTLs short for data where staleness hurts.
 - **Built in, don't reimplement:**
